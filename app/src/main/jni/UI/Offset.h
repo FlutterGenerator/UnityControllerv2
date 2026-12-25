@@ -12,12 +12,13 @@ namespace UI {
             if (d == nullptr) {
                 // дамп большой, поэтому по кнопке
                 if (!ImGui::Button("Load classes")) return;
-                d = new DUMPER::Dumper(dlopen("libil2cpp.so", 4));
+                d = new DUMPER::Dumper(dlopen("libil2cpp.so", 4), true);
                 for (int i = 0; i < (int) d->modules.size(); i++) {
                     if (d->modules[i]->name == "Assembly-CSharp.dll") dll = i;
                 }
             }
 
+            ImGui::Text("Images: %d", (int) d->modules.size());
             if (ImGui::BeginCombo("DLL", dll != -1 ? d->modules[dll]->name.c_str() : "-- Select --")) {
                 for (int i = 0; i < (int) d->modules.size(); i++) {
                     ImGui::PushID(i);

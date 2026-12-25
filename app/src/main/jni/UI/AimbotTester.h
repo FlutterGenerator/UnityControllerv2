@@ -78,7 +78,10 @@ namespace AIMBOT_TESTER {
     
     
     void DoAimBot() {
-        if(OBJECT_SCANNER::AimBotMe != NULL) {
+        if(OBJECT_SCANNER::AimBotMe && !OBJECT_SCANNER::AimBotMe->alive()) {
+            OBJECT_SCANNER::AimBotMe = NULL;
+        }
+        if((config.aimbot || config.teleport) && OBJECT_SCANNER::AimBotMe != NULL) {
             RotateCameraToTarget();
         }
                          

@@ -84,7 +84,7 @@ namespace DUMPER {
         public:
             std::vector<Module *> modules;
             bool init = false;
-            Dumper(void *handle = nullptr) ;
+            Dumper(void *handle = nullptr, bool load = false);
             void GenDump();
             const char *GetPackageName();
     };

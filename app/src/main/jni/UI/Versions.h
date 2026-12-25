@@ -6,31 +6,62 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <jni.h>
+#include "Includes/Logger.h"
 
-// Версии игры и Unity. Берутся через internal call из libunity:
-// он есть, даже если C#-метод вырезан из игры (stripping)
 namespace VERSIONS {
     static char app[64] = "waiting...";
     static char unity[64] = "waiting...";
     static std::atomic<bool> done{false};
-    static JavaVM *vm = nullptr; // заполняется в JNI_OnLoad
+    static JavaVM *vm = nullptr;
 
     struct MonoStr { void *klass; void *monitor; int32_t length; uint16_t chars[1]; };
+
+    static JavaVM *getVM() {
+        if (vm) return vm;
+        void *lib = dlopen("libnativehelper.so", RTLD_LAZY);
+        if (!lib) lib = dlopen("libart.so", RTLD_LAZY);
+        if (lib) {
+            typedef jint (*GetVMs_t)(JavaVM **, jsize, jsize *);
+            auto fn = (GetVMs_t)dlsym(lib, "JNI_GetCreatedJavaVMs");
+            if (fn) {
+                JavaVM *vms[1];
+                jsize n = 0;
+                if (fn(vms, 1, &n) == JNI_OK && n > 0) {
+                    vm = vms[0];
+                    return vm;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    static JNIEnv *getEnv() {
+        JavaVM *v = getVM();
+        if (!v) return nullptr;
+        JNIEnv *env = nullptr;
+        jint r = v->GetEnv((void **) &env, JNI_VERSION_1_6);
+        if (r == JNI_OK) return env;
+        if (r == JNI_EDETACHED) {
+            if (v->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
+            return env;
+        }
+        return nullptr;
+    }
 
     static void read(void *(*resolve)(const char *), const char *name, char *out) {
         strcpy(out, "unknown");
         auto fn = resolve ? (MonoStr *(*)()) resolve(name) : nullptr;
         MonoStr *s = fn ? fn() : nullptr;
         if (!s) return;
-        int n = s->length < 63 ? s->length : 63;
+        if (s->length <= 0 || s->length > 63) return;
+        int n = s->length;
         for (int i = 0; i < n; i++) out[i] = s->chars[i] < 128 ? (char) s->chars[i] : '?';
         out[n] = 0;
     }
 
-    // versionName из APK (то же, что Application.version)
     static void readFromAndroid() {
-        JNIEnv *env = nullptr;
-        if (!vm || vm->GetEnv((void **) &env, JNI_VERSION_1_6) != JNI_OK) return;
+        JNIEnv *env = getEnv();
+        if (!env) return;
         if (env->PushLocalFrame(16) != 0) return;
         auto failed = [env]() {
             if (!env->ExceptionCheck()) return false;
@@ -65,7 +96,6 @@ namespace VERSIONS {
         env->PopLocalFrame(nullptr);
     }
 
-    // ищет строку вида 2022.3.62f2 или 6000.0.23f1
     static bool findVersion(const char *d, int len, char *out) {
         auto digits = [&](int &i) { int s = i; while (i < len && d[i] >= '0' && d[i] <= '9') i++; return i > s; };
         for (int start = 0; start < len; start++) {
@@ -83,11 +113,9 @@ namespace VERSIONS {
         return false;
     }
 
-    // запасной способ: версия записана в заголовке файлов данных внутри APK,
-    // не зависит от internal call (в Unity 6 их имена и сигнатуры изменились)
     static void readUnityFromAssets() {
-        JNIEnv *env = nullptr;
-        if (!vm || vm->GetEnv((void **) &env, JNI_VERSION_1_6) != JNI_OK) return;
+        JNIEnv *env = getEnv();
+        if (!env) return;
         if (env->PushLocalFrame(16) != 0) return;
         auto failed = [env]() {
             if (!env->ExceptionCheck()) return false;
@@ -122,16 +150,21 @@ namespace VERSIONS {
         env->PopLocalFrame(nullptr);
     }
 
-    // только из главного потока Unity
     static void fetch() {
         if (done) return;
+
         void *lib = dlopen("libil2cpp.so", RTLD_NOLOAD | RTLD_LAZY);
         auto resolve = lib ? (void *(*)(const char *)) dlsym(lib, "il2cpp_resolve_icall") : nullptr;
-        read(resolve, "UnityEngine.Application::get_version", app);
-        read(resolve, "UnityEngine.Application::get_unityVersion", unity);
-        if (strcmp(app, "unknown") == 0) readFromAndroid();
-        if (strcmp(unity, "unknown") == 0) readUnityFromAssets();
-        done = true;
+        if (resolve) {
+            read(resolve, "UnityEngine.Application::get_version", app);
+            read(resolve, "UnityEngine.Application::get_unityVersion", unity);
+        }
+        if (strcmp(app, "unknown") == 0 || strcmp(app, "waiting...") == 0) readFromAndroid();
+        if (strcmp(unity, "unknown") == 0 || strcmp(unity, "waiting...") == 0) readUnityFromAssets();
+
+        bool appOk = strcmp(app, "unknown") != 0 && strcmp(app, "waiting...") != 0;
+        bool unityOk = strcmp(unity, "unknown") != 0 && strcmp(unity, "waiting...") != 0;
+        if (appOk && unityOk) done = true;
     }
 }
 #endif

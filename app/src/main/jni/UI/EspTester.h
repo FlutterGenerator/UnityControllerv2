@@ -4,7 +4,8 @@
 #include <cmath>
 #include <algorithm>
 #include <string>
-    #define CREATE_COLOR(r, g, b, a) new float[4] {(float)r, (float)g, (float)b, (float)a};
+
+#define CREATE_COLOR(r, g, b, a) new float[4] {(float)r, (float)g, (float)b, (float)a};
 
 namespace ESP_TESTER {
     static int itemsPerPage = 20;
@@ -17,35 +18,36 @@ namespace ESP_TESTER {
         bool box = false;
         bool name = false;
     } config;
-    
-    
+
     int32_t ToColor(float *col) {
         return ImGui::ColorConvertFloat4ToU32(*(ImVec4 *) (col));
     }
-    
+
     float *EspAlive = CREATE_COLOR(255, 255, 255, 255);
     float espLineSize = 1.0;
-    
+
     struct EspItem {
         Vector3 base, top;
         std::string name;
     };
     static std::vector<EspItem> items;
     static bool loading = false;
+    static std::string espclassStorage = "null";
 
-    // главный поток: считаем, где объекты на экране
     void update() {
         items.clear();
-        loading = !OBJECT_SCANNER::force && Structs::SceneManager::get_sceneCount() > 1;
+        static int lastScene = 0;
+        int scene = (int) (uintptr_t) Structs::SceneManager::getActiveScene();
+        loading = !OBJECT_SCANNER::force && lastScene != 0 && scene != lastScene;
+        lastScene = scene;
         if (loading) {
             UI::SelectedCam = NULL;
             OBJECT_SCANNER::EspObjects.clear();
             OBJECT_SCANNER::AimbotObjects.clear();
             OBJECT_SCANNER::PlayerObjects.clear();
-            OBJECT_SCANNER::ClassList.clear();
+            OBJECT_SCANNER::startScan();
             OBJECT_SCANNER::AimBotMe = NULL;
             OBJECT_SCANNER::playerlate = NULL;
-            OBJECT_SCANNER::ClassSet.clear();
             checkedItem = -1;
             selectedPage = 0;
             AIMBOT_TESTER::checkedItem = -1;
@@ -77,7 +79,6 @@ namespace ESP_TESTER {
         }
     }
 
-    // поток отрисовки: только рисуем
     void DrawESP(ImDrawList *draw, int glWidth, int glHeight) {
         if (loading) {
             draw->AddText(ImVec2(glWidth / 2.0f, glHeight / 1.2f), ToColor(EspAlive), "UnityGameController [Message] : Loading...");
@@ -94,33 +95,36 @@ namespace ESP_TESTER {
             if (config.name) draw->AddText(ImVec2(x, y - 4), ToColor(EspAlive), item.name.c_str());
         }
     }
-
 }
-    
+
 namespace UI {
     class EspTester {
     public:
-         static void UI() {
-            
-            // Create tabs
-            ImVec2 windowSize(800, 800);
+        static void UI() {
             if (ImGui::BeginTabBar("Controls")) {
                 if (ImGui::BeginTabItem("Classes")) {
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-                    
-                    if (ImGui::BeginCombo("Classes", OBJECT_SCANNER::espclass != "null" ? OBJECT_SCANNER::espclass : "-- Select --")) {
-                        for (int i = 0; i < OBJECT_SCANNER::ClassList.size(); i++) {
+
+                    ImGui::Text("hook calls: %lu", OBJECT_SCANNER::hookCalls);
+
+                    const char *preview = (OBJECT_SCANNER::espclass && strcmp(OBJECT_SCANNER::espclass, "null") != 0)
+                                          ? OBJECT_SCANNER::espclass : "-- Select --";
+
+                    if (ImGui::BeginCombo("Classes", preview)) {
+                        std::lock_guard<std::mutex> lk(OBJECT_SCANNER::dataMutex);
+                        for (int i = 0; i < (int)OBJECT_SCANNER::ClassList.size(); i++) {
                             bool selected = OBJECT_SCANNER::ClassList[i] == OBJECT_SCANNER::espclass;
                             if (ImGui::Selectable(OBJECT_SCANNER::ClassList[i].c_str(), selected)) {
-                                 OBJECT_SCANNER::EspObjects.clear();
-                                 OBJECT_SCANNER::playerlate = NULL;
-                                 OBJECT_SCANNER::espclass = strdup(OBJECT_SCANNER::ClassList[i].c_str());
+                                OBJECT_SCANNER::EspObjects.clear();
+                                OBJECT_SCANNER::playerlate = NULL;
+                                ESP_TESTER::espclassStorage = OBJECT_SCANNER::ClassList[i];
+                                OBJECT_SCANNER::espclass = ESP_TESTER::espclassStorage.c_str();
                             }
-                            if (selected)
-                                ImGui::SetItemDefaultFocus();
+                            if (selected) ImGui::SetItemDefaultFocus();
                         }
                         ImGui::EndCombo();
                     }
+
                     ImGui::Text("Objects: %zu", OBJECT_SCANNER::EspObjects.size());
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
                     ImGui::Checkbox("Enable Esp", &ESP_TESTER::config.isEsp);
@@ -131,25 +135,18 @@ namespace UI {
                     ImGui::PopStyleVar();
                     ImGui::EndTabItem();
                 }
-                
-                
-                
+
                 if (ImGui::BeginTabItem("ESP Objects")) {
                     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-                    for (int i = 0; i < OBJECT_SCANNER::EspObjects.size(); i++) {
-                        if(OBJECT_SCANNER::EspObjects[i] == nullptr) {
-                            continue;
-                        }
+                    for (int i = 0; i < (int)OBJECT_SCANNER::EspObjects.size(); i++) {
+                        if (OBJECT_SCANNER::EspObjects[i] == nullptr) continue;
                         Editor::Transform(OBJECT_SCANNER::EspObjects[i]).UI(i);
                     }
-                    
                     ImGui::PopStyleVar();
                     ImGui::EndTabItem();
                 }
-                
-                
                 ImGui::EndTabBar();
-            }         
+            }
         }
     };
 }

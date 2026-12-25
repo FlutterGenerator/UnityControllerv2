@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <functional>
 #include <chrono>
+#include <dlfcn.h>
 
 #include "ThreadPool.h"
 #include "MainThread.h"
@@ -25,8 +26,10 @@ namespace OBJECT_SCANNER {
     bool AimbotScanning = true;
     bool PlayersScanning = true;
     bool force = false;
-    int interval = 0; // 0: обрабатывать каждый объект
+    int interval = 200; // FIX: было 50 — снижает нагрузку CPU
     int glHeight, glWidth;
+    unsigned long hookCalls = 0;
+
     std::unordered_set<std::string> ClassSet;
     std::vector<std::string> ClassList = {"None"};
     std::vector<void *> CLists;
@@ -43,22 +46,20 @@ namespace OBJECT_SCANNER {
     pthread_t scanner;
     IL2cpp::Class *MonoBehaviour;
     std::mutex dataMutex;
-    
+
     bool find(std::string inputString, std::string text) {
         size_t found = inputString.find(text);
         return (found != std::string::npos);
     }
-    
+
     std::shared_ptr<std::thread> previousThread;
     int workers = 5;
     int savedWorkers = -1;
     ThreadPool *threadPool = NULL;
     Structs::Transform *(*Scanner_Get_Object)(...);
-    
-    void (*MainTick)() = nullptr; // выполняется в главном потоке Unity
 
-    // держим C#-объект живым: GC не видит указатели в наших списках
-    // и может отдать эту память другому объекту
+    void (*MainTick)() = nullptr;
+
     void pin(void *obj) {
         static uint32_t (*gchandle_new)(void *, bool) = nullptr;
         if (!gchandle_new) {
@@ -69,41 +70,45 @@ namespace OBJECT_SCANNER {
         if (gchandle_new && obj && pinned.insert(obj).second) gchandle_new(obj, false);
     }
 
+    void addClass(const std::string &name) {
+        if (name.empty() || name == "None") return;
+        std::lock_guard<std::mutex> lk(dataMutex);
+        if (ClassSet.count(name) == 0) {
+            ClassSet.insert(name);
+            ClassList.push_back(name);
+        }
+    }
+
     void handleData(IL2cpp::Class *thiz) {
+        if (!thiz) return;
         IL2cpp::Class *clz = *(IL2cpp::Class **)thiz;
+        if (!clz) return;
         const char *ObjectClass = clz->get_name();
-        
+        if (!ObjectClass) return;
+
         if (scanning) {
             bool add = false;
             if (ClassSet.count(ObjectClass) == 0) {
-                if(!FilterClass) {
+                if (!FilterClass) {
                     add = true;
-                    goto add;
-                }
-                 for (int i = 0; i < clz->get_extends().size(); i++) {
-                 if(find(clz->get_extends()[i], "Behaviour")) {
-                    add = true;
-                    goto add;
-                     break;
-                }
-              }
-            }
-            
-            add:
-            if (add) {
-                 if (ClassSet.count(ObjectClass) == 0) {
-                    ClassSet.insert(ObjectClass);
-                    ClassList.push_back(ObjectClass);
+                } else {
+                    for (int i = 0; i < (int)clz->get_extends().size(); i++) {
+                        if (find(clz->get_extends()[i], "Behaviour")) {
+                            add = true;
+                            break;
+                        }
+                    }
                 }
             }
+            if (add) addClass(ObjectClass);
         }
-        
+
         Structs::Transform *obj = nullptr;
-        
         if (EspScanning || AimbotScanning || PlayersScanning) {
             obj = Scanner_Get_Object(thiz);
         }
-        
+        if (!obj) return;
+
         if (EspScanning) {
             if (strcmp(ObjectClass, espclass) == 0) {
                 auto checkObj = std::find(EspObjects.begin(), EspObjects.end(), obj);
@@ -112,11 +117,9 @@ namespace OBJECT_SCANNER {
                     EspObjects.push_back(obj);
                 }
             }
-            if(EspObjects.size() > 0) {
-                playerlate = EspObjects[0];
-            }
-         }
-        
+            if (EspObjects.size() > 0) playerlate = EspObjects[0];
+        }
+
         if (AimbotScanning) {
             if (strcmp(ObjectClass, aimbotclass) == 0) {
                 auto checkObj = std::find(AimbotObjects.begin(), AimbotObjects.end(), obj);
@@ -126,7 +129,7 @@ namespace OBJECT_SCANNER {
                 }
             }
         }
-        
+
         if (PlayersScanning) {
             if (strcmp(ObjectClass, playerclass) == 0) {
                 auto checkObj = std::find(PlayerObjects.begin(), PlayerObjects.end(), obj);
@@ -137,72 +140,174 @@ namespace OBJECT_SCANNER {
             }
         }
     }
-    
+
     Structs::Transform *Scanner(IL2cpp::Class *thiz) {
-        if (MainTick) MainTick();
+        hookCalls++;
         if (!HookStarted) return Scanner_Get_Object(thiz);
-       static std::chrono::steady_clock::time_point lastScanTime;
-        const std::chrono::milliseconds minScanInterval(interval);
-        
-       std::chrono::steady_clock::time_point currentTime = std::chrono::steady_clock::now();
+        if (!Scanner_Get_Object) return nullptr;
+
+        static std::chrono::steady_clock::time_point lastScanTime;
+        int iv = interval;
+        if (iv < 100) iv = 100; // FIX: не ниже 100 мс
+        const std::chrono::milliseconds minScanInterval(iv);
+
+        std::chrono::steady_clock::time_point currentTime = std::chrono::steady_clock::now();
         if (currentTime - lastScanTime < minScanInterval) {
             return Scanner_Get_Object(thiz);
         }
-        // Unity API можно вызывать только из главного потока,
-        // поэтому объект обрабатывается прямо здесь, без ThreadPool
+
         if (thiz) {
             std::lock_guard<std::recursive_mutex> guard(MAIN::lock);
             handleData(thiz);
         }
         lastScanTime = currentTime;
-        
-        
-        
+
         return Scanner_Get_Object(thiz);
     }
-    
+
     void (*Remove_Object)(...);
-    
+
     void Remove(Structs::GameObject *thiz) {
-        if(thiz != nullptr) {
+        if (thiz != nullptr) {
             std::lock_guard<std::recursive_mutex> guard(MAIN::lock);
             IL2cpp::Class *c = *(IL2cpp::Class **)thiz;
+            if (!c) { if (Remove_Object) Remove_Object(thiz); return; }
             std::string name = c->get_name();
-            if(name == "GameObject") {
+            if (name == "GameObject") {
                 Structs::Transform *t = thiz->get_transform();
-               if(EspObjects.size() > 0 && EspScanning) {
+                if (EspObjects.size() > 0 && EspScanning) {
                     EspObjects.erase(std::remove(EspObjects.begin(), EspObjects.end(), t), EspObjects.end());
                 }
-                if(AimbotObjects.size() > 0 && AimbotScanning) {
+                if (AimbotObjects.size() > 0 && AimbotScanning) {
                     AimbotObjects.erase(std::remove(AimbotObjects.begin(), AimbotObjects.end(), t), AimbotObjects.end());
                 }
-                if(PlayerObjects.size() > 0 && PlayersScanning) {
+                if (PlayerObjects.size() > 0 && PlayersScanning) {
                     PlayerObjects.erase(std::remove(PlayerObjects.begin(), PlayerObjects.end(), t), PlayerObjects.end());
                 }
             }
         }
-        Remove_Object(thiz);
+        if (Remove_Object) Remove_Object(thiz);
     }
-    
+
+    void *find_get_transform_by_class_name() {
+        typedef void *(*ClassFromName_t)(void *, const char *, const char *);
+        typedef void *(*ClassGetMethod_t)(void *, const char *, int);
+
+        auto class_from_name = (ClassFromName_t)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+        auto class_get_method = (ClassGetMethod_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+
+        if (!class_from_name || !class_get_method) {
+            LOGE("find_get_transform_by_class_name: missing symbols");
+            return nullptr;
+        }
+
+        void *klass = class_from_name(nullptr, "UnityEngine", "Component");
+        if (!klass) {
+            LOGE("Component not found via class_from_name");
+            return nullptr;
+        }
+        void *method_info = class_get_method(klass, "get_transform", 0);
+        if (!method_info) {
+            LOGE("get_transform not found on Component");
+            return nullptr;
+        }
+        return *(void **)method_info;
+    }
+
     void *scan_thread(void *) {
-        auto offset = IL2Cpp::Il2CppGetMethodOffset("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "get_transform", 0);
-        if (!IL2Cpp::IsStub((void *)offset)) hook((void *)offset, (void *)Scanner, (void **)&Scanner_Get_Object);
-        auto destroy = IL2Cpp::Il2CppGetMethodOffset("UnityEngine.CoreModule.dll", "UnityEngine", "Object", "Destroy", 1);
-        if (!IL2Cpp::IsStub((void *)destroy)) hook((void *)destroy, (void *)Remove, (void **)&Remove_Object);
-        
+        void *offset = (void *)IL2Cpp::Il2CppGetMethodOffset("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "get_transform", 0);
+        if (offset && !IL2Cpp::IsStub(offset)) {
+            hook(offset, (void *)Scanner, (void **)&Scanner_Get_Object);
+            LOGI("get_transform hooked at %p", offset);
+            HookStarted = true;
+        } else {
+            LOGE("Il2CppGetMethodOffset failed (offset=%p), trying class_from_name fallback...", offset);
+            void *fallback = find_get_transform_by_class_name();
+            if (fallback && !IL2Cpp::IsStub(fallback)) {
+                hook(fallback, (void *)Scanner, (void **)&Scanner_Get_Object);
+                LOGI("get_transform hooked via class_from_name at %p", fallback);
+                HookStarted = true;
+            } else {
+                LOGE("get_transform fallback also failed: %p", fallback);
+            }
+        }
+
+        void *destroy = (void *)IL2Cpp::Il2CppGetMethodOffset("UnityEngine.CoreModule.dll", "UnityEngine", "Object", "Destroy", 1);
+        if (destroy && !IL2Cpp::IsStub(destroy)) {
+            hook(destroy, (void *)Remove, (void **)&Remove_Object);
+            LOGI("Destroy hooked at %p", destroy);
+        } else {
+            LOGE("Destroy offset invalid: %p", destroy);
+        }
+
         pthread_exit(nullptr);
-        
         return nullptr;
     }
-    
-    // ставит хуки один раз при запуске
+
     void install() {
         pthread_create(&scanner, nullptr, scan_thread, nullptr);
     }
 
+    // Тяжёлый перебор классов — вызывать ТОЛЬКО в фоне, НЕ из startScan
+    void scan_classes_from_il2cpp() {
+        typedef void *(*DomainGet_t)();
+        typedef void **(*DomainGetAssemblies_t)(void *, size_t *);
+        typedef void *(*AssemblyGetImage_t)(void *);
+        typedef size_t (*ImageGetClassCount_t)(void *);
+        typedef void *(*ImageGetClass_t)(void *, size_t);
+        typedef const char *(*ClassGetName_t)(void *);
+
+        auto domain_get = (DomainGet_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+        auto domain_get_assemblies = (DomainGetAssemblies_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+        auto assembly_get_image = (AssemblyGetImage_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+        auto image_get_class_count = (ImageGetClassCount_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+        auto image_get_class = (ImageGetClass_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+        auto class_get_name = (ClassGetName_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+
+        if (!domain_get || !domain_get_assemblies || !assembly_get_image || !image_get_class_count || !image_get_class || !class_get_name) {
+            LOGE("scan_classes_from_il2cpp: missing il2cpp symbols");
+            return;
+        }
+        auto domain = domain_get();
+        if (!domain) return;
+        size_t size = 0;
+        void **assemblies = domain_get_assemblies(domain, &size);
+        if (!assemblies || size == 0) {
+            LOGI("scan_classes_from_il2cpp: no assemblies");
+            return;
+        }
+        for (size_t i = 0; i < size; i++) {
+            void *image = assembly_get_image(assemblies[i]);
+            if (!image) continue;
+            size_t count = image_get_class_count(image);
+            for (size_t j = 0; j < count; j++) {
+                void *klass = image_get_class(image, j);
+                if (!klass) continue;
+                const char *name = class_get_name(klass);
+                if (name && name[0]) addClass(name);
+            }
+        }
+        LOGI("scan_classes_from_il2cpp: total classes=%zu", ClassList.size());
+    }
+
     void startScan() {
         scanning = true;
+        if (interval < 100) interval = 100;
+        std::lock_guard<std::mutex> lk(dataMutex);
         ClassList.clear();
+        ClassSet.clear();
+
+        // Только быстрый предзаполненный список — без тяжёлого перебора
+        const char* known[] = {
+            "Player", "Enemy", "Avatar", "Character", "LocalPlayer",
+            "PlayerController", "FPSController", "Bot", "AI",
+            "Camera", "Transform", "GameObject",
+            "SkinnedMeshRenderer", "MeshRenderer"
+        };
+        for (const char* name : known) {
+            ClassSet.insert(name);
+            ClassList.push_back(name);
+        }
+        // scan_classes_from_il2cpp(); ← НЕ вызывать здесь, иначе ANR
     }
 }
-
